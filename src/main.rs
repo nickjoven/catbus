@@ -12,6 +12,8 @@ use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
+mod project;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "catbus",
@@ -51,6 +53,8 @@ enum Command {
     Validate(ValidateArgs),
     /// Validate + emit handoff and then run a command
     Guard(GuardArgs),
+    /// Compile a warrant-aware, non-poisoned working context from ket dag audit
+    Project(ProjectArgs),
     /// Report bytes and estimated tokens: handoff block vs. the full artifacts
     Stats(StatsArgs),
     /// Garbage-collect unreferenced packet blobs (noop placeholder)
@@ -172,11 +176,94 @@ struct GuardArgs {
     #[arg(long)]
     require_cdom: bool,
 
+    /// Optional warrant policy for live projection gating ('mechanical', 'model-consensus', path, or CID)
+    #[arg(long)]
+    policy: Option<String>,
+
+    /// Optional precomputed ket.audit/v1 JSON file for projection gating
+    #[arg(long)]
+    audit_json: Option<PathBuf>,
+
+    /// Path to ket executable when running live `ket dag audit` (env: KET_BIN)
+    #[arg(long, default_value = "ket", env = "KET_BIN")]
+    ket: String,
+
+    /// Project the entire ket store (with --policy)
+    #[arg(long)]
+    project_all: bool,
+
+    /// Root DAG node CID(s) to project (repeatable, with --policy)
+    #[arg(long = "project-root")]
+    project_roots: Vec<String>,
+
+    /// Support rule override forwarded to `ket dag audit` ('all' or 'any')
+    #[arg(long, value_parser = ["all", "any"])]
+    support: Option<String>,
+
+    /// Required context_cid forwarded to `ket dag audit`
+    #[arg(long)]
+    required_context: Option<String>,
+
+    /// Maximum UTF-8 bytes to inline per standing node in the projection
+    #[arg(long, default_value_t = 4096)]
+    max_inline_bytes: usize,
+
+    /// Refuse to launch the command if any node is contested (Context Clash)
+    #[arg(long)]
+    fail_on_clash: bool,
+
     /// Command to run after validation and handoff output. It receives
     /// CATBUS_CID, CATBUS_HANDOFF_FILE (always) and CATBUS_HANDOFF (the block,
-    /// only when it is under 64 KiB), and its exit status is relayed.
+    /// only when it is under 64 KiB), plus CATBUS_PROJECTION_FILE/CATBUS_PROJECTION
+    /// when --policy or --audit-json is used, and its exit status is relayed.
     #[arg(last = true)]
     cmd: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct ProjectArgs {
+    /// Root DAG node CID(s) to project
+    roots: Vec<String>,
+
+    /// Project every non-evaluation node in the ket store
+    #[arg(long, conflicts_with = "roots")]
+    all: bool,
+
+    /// Warrant policy: 'mechanical', 'model-consensus', a JSON file path, or a CAS CID
+    #[arg(long, default_value = "mechanical")]
+    policy: String,
+
+    /// Optional support rule override ('all' or 'any')
+    #[arg(long, value_parser = ["all", "any"])]
+    support: Option<String>,
+
+    /// Optional required context_cid override for freshness checking
+    #[arg(long)]
+    required_context: Option<String>,
+
+    /// Read a precomputed ket.audit/v1 JSON file instead of invoking `ket dag audit`
+    #[arg(long)]
+    audit_json: Option<PathBuf>,
+
+    /// Path to ket executable (env: KET_BIN)
+    #[arg(long, default_value = "ket", env = "KET_BIN")]
+    ket: String,
+
+    /// Maximum UTF-8 bytes to inline per standing node (larger blobs stay reference-only)
+    #[arg(long, default_value_t = 4096)]
+    max_inline_bytes: usize,
+
+    /// Exit with error if any node is contested (Context Clash)
+    #[arg(long)]
+    fail_on_clash: bool,
+
+    /// Store the compiled catbus.projection/v1 blob in CAS and create a context DAG node
+    #[arg(long)]
+    pack: bool,
+
+    /// Agent name used when --pack stores a projection node
+    #[arg(long, default_value = "catbus")]
+    agent: String,
 }
 
 #[derive(Args, Debug)]
@@ -260,6 +347,7 @@ fn main() -> Result<ExitCode> {
         Command::Handoff(args) => cmd_handoff(&ket_home, args, cli.json),
         Command::Validate(args) => cmd_validate(&ket_home, args, cli.json),
         Command::Guard(args) => return cmd_guard(&ket_home, args, cli.json),
+        Command::Project(args) => cmd_project(&ket_home, args, cli.json),
         Command::Stats(args) => cmd_stats(&ket_home, args, cli.json),
         Command::Gc => cmd_gc(&ket_home, cli.json),
     }?;
@@ -838,62 +926,210 @@ fn cmd_validate(base: &Path, args: ValidateArgs, json: bool) -> Result<()> {
     }
 }
 
+fn cmd_project(base: &Path, args: ProjectArgs, json: bool) -> Result<()> {
+    let cas = open_cas(base)?;
+    let audit = if let Some(path) = &args.audit_json {
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        project::parse_audit_json(&bytes)?
+    } else {
+        project::run_ket_audit(
+            &args.ket,
+            base,
+            &args.roots,
+            args.all,
+            &args.policy,
+            args.support.as_deref(),
+            args.required_context.as_deref(),
+        )?
+    };
+
+    let packet = project::build_projection(&cas, &audit, args.max_inline_bytes)?;
+    let block = project::render_projection(&packet);
+
+    let mut stored_node_cid: Option<String> = None;
+    let mut stored_content_cid: Option<String> = None;
+    if args.pack {
+        let bytes = packet.to_canonical_bytes()?;
+        let content_cid = cas.put(&bytes)?;
+        let dag = Dag::new(&cas);
+        let parents: Vec<Cid> = packet
+            .verified
+            .iter()
+            .chain(packet.unverified.iter())
+            .filter_map(|item| {
+                let cid = Cid::from(item.cid.as_str());
+                dag.get_node(&cid).ok().map(|_| cid)
+            })
+            .collect();
+        let mut node = DagNode::new(NodeKind::Context, parents, content_cid.clone(), &args.agent);
+        node.meta = vec![
+            ("policy_cid".to_string(), packet.policy_cid.clone()),
+            ("role".to_string(), "projection".to_string()),
+            ("schema".to_string(), project::PROJECTION_SCHEMA.to_string()),
+        ];
+        let node_cid = dag.put_node(&node)?;
+        let _ = append_log(
+            base,
+            "catbus:project",
+            &format!("node={} content={} policy={}", node_cid, content_cid, packet.policy_cid),
+        );
+        stored_node_cid = Some(node_cid.as_str().to_string());
+        stored_content_cid = Some(content_cid.as_str().to_string());
+    }
+
+    if json {
+        let mut val = serde_json::to_value(&packet)?;
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(nc) = &stored_node_cid {
+                obj.insert("node_cid".to_string(), serde_json::Value::String(nc.clone()));
+            }
+            if let Some(cc) = &stored_content_cid {
+                obj.insert("content_cid".to_string(), serde_json::Value::String(cc.clone()));
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        print!("{block}");
+        if let Some(nc) = &stored_node_cid {
+            println!("projection_node_cid: {nc}");
+        }
+    }
+
+    if args.fail_on_clash && packet.has_clashes() {
+        return Err(anyhow!(
+            "projection blocked: {} contested node(s) (Context Clash)",
+            packet.clashes.len()
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_guard(base: &Path, args: GuardArgs, json: bool) -> Result<ExitCode> {
     let cas = open_cas(base)?;
     let dag = Dag::new(&cas);
-    let cid = if let Some(cid) = args.cid {
-        cid
+
+    let wants_projection = args.policy.is_some()
+        || args.audit_json.is_some()
+        || args.project_all
+        || !args.project_roots.is_empty()
+        || args.fail_on_clash;
+
+    let cid_opt = if let Some(cid) = args.cid {
+        Some(cid)
     } else if let Ok(env_cid) = std::env::var("CATBUS_CID") {
-        env_cid
+        Some(env_cid)
     } else {
-        return Err(anyhow!("missing CID (use --cid or set CATBUS_CID)"));
+        None
     };
 
-    let validate_args = ValidateArgs {
-        cid: cid.clone(),
-        require_artifacts: args.require_artifacts,
-        require_cdom: args.require_cdom,
-    };
-    cmd_validate(base, validate_args, json)?;
+    if cid_opt.is_none() && !wants_projection {
+        return Err(anyhow!(
+            "missing CID (use --cid / CATBUS_CID, or pass --policy / --audit-json for projection guard)"
+        ));
+    }
 
-    let handoff_args = HandoffArgs {
-        cid: cid.clone(),
-        json: false,
-    };
-    cmd_handoff(base, handoff_args, json)?;
+    let mut handoff_block: Option<String> = None;
+    if let Some(cid) = &cid_opt {
+        let validate_args = ValidateArgs {
+            cid: cid.clone(),
+            require_artifacts: args.require_artifacts,
+            require_cdom: args.require_cdom,
+        };
+        cmd_validate(base, validate_args, json)?;
+
+        let handoff_args = HandoffArgs {
+            cid: cid.clone(),
+            json: false,
+        };
+        cmd_handoff(base, handoff_args, json)?;
+
+        let node = dag.get_node(&Cid::from(cid.as_str())).context("get node")?;
+        let packet = load_packet(&cas, &node)?;
+        handoff_block = Some(render_handoff(cid, &node, &packet));
+    }
+
+    let mut projection_block: Option<String> = None;
+    if wants_projection {
+        let audit = if let Some(path) = &args.audit_json {
+            let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            project::parse_audit_json(&bytes)?
+        } else {
+            let policy = args.policy.as_deref().unwrap_or("mechanical");
+            let use_all = args.project_all || args.project_roots.is_empty();
+            project::run_ket_audit(
+                &args.ket,
+                base,
+                &args.project_roots,
+                use_all,
+                policy,
+                args.support.as_deref(),
+                args.required_context.as_deref(),
+            )?
+        };
+        let proj = project::build_projection(&cas, &audit, args.max_inline_bytes)?;
+        let block = project::render_projection(&proj);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&proj)?);
+        } else {
+            print!("{block}");
+        }
+        if args.fail_on_clash && proj.has_clashes() {
+            return Err(anyhow!(
+                "guard blocked: {} contested node(s) (Context Clash)",
+                proj.clashes.len()
+            ));
+        }
+        projection_block = Some(block);
+    }
 
     if args.cmd.is_empty() {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // Hand the handoff to the agent, not just to our own stdout. The first
-    // sieve audit of this repo confirmed that guard printed the block and then
-    // exec'd the command with nothing — the "gate" gated, but transferred no
-    // context. The child now gets the CID, a private file path, and (when it
-    // fits in an environment string) the block itself.
-    let node = dag.get_node(&Cid::from(cid.as_str())).context("get node")?;
-    let packet = load_packet(&cas, &node)?;
-    let block = render_handoff(&cid, &node, &packet);
     // Lives until the child has exited; dropped (deleted) after.
-    let handoff_file = write_handoff_file(&block)?;
+    let handoff_file = handoff_block
+        .as_deref()
+        .map(write_handoff_file)
+        .transpose()?;
+    let projection_file = projection_block
+        .as_deref()
+        .map(write_handoff_file)
+        .transpose()?;
 
     let mut command = std::process::Command::new(&args.cmd[0]);
     command.args(&args.cmd[1..]);
-    command
-        .env("CATBUS_CID", &cid)
-        .env("CATBUS_HANDOFF_FILE", handoff_file.path());
-    match handoff_env(&block) {
-        Some(block) => {
-            command.env("CATBUS_HANDOFF", block);
+    if let (Some(cid), Some(hf), Some(block)) = (&cid_opt, &handoff_file, &handoff_block) {
+        command
+            .env("CATBUS_CID", cid)
+            .env("CATBUS_HANDOFF_FILE", hf.path());
+        match handoff_env(block) {
+            Some(block) => {
+                command.env("CATBUS_HANDOFF", block);
+            }
+            None => warn!(
+                "handoff block is {} bytes, above the {HANDOFF_ENV_MAX}-byte limit for CATBUS_HANDOFF; \
+                 the child gets it through CATBUS_HANDOFF_FILE only",
+                block.len()
+            ),
         }
-        None => warn!(
-            "handoff block is {} bytes, above the {HANDOFF_ENV_MAX}-byte limit for CATBUS_HANDOFF; \
-             the child gets it through CATBUS_HANDOFF_FILE only",
-            block.len()
-        ),
     }
+    if let (Some(pf), Some(block)) = (&projection_file, &projection_block) {
+        command.env("CATBUS_PROJECTION_FILE", pf.path());
+        match handoff_env(block) {
+            Some(block) => {
+                command.env("CATBUS_PROJECTION", block);
+            }
+            None => warn!(
+                "projection block is {} bytes, above the {HANDOFF_ENV_MAX}-byte limit for CATBUS_PROJECTION; \
+                 the child gets it through CATBUS_PROJECTION_FILE only",
+                block.len()
+            ),
+        }
+    }
+
     let status = command.status().context("run guard command")?;
     drop(handoff_file);
+    drop(projection_file);
 
     if !status.success() {
         warn!("guard command failed: {status}");
