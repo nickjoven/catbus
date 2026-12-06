@@ -100,6 +100,25 @@ too long" (Linux caps one environment string at 128 KiB); read
 `CATBUS_HANDOFF_FILE` when `CATBUS_HANDOFF` is unset. The script needs `catbus`
 on `PATH`.
 
+## Warrant-Aware Projection & Rewind (`catbus project`)
+Compile a deterministic, prefix-stable working context (`catbus.projection/v1`)
+from `ket dag audit --json` (or a saved `--audit-json` file):
+
+```sh
+catbus project --all --policy mechanical --fail-on-clash
+catbus project <root-cid> --policy mechanical --pack
+catbus guard --policy mechanical --project-all --fail-on-clash -- your-agent-command
+```
+
+Nodes are partitioned into four explicit sections:
+- **Verified facts** (`standing=in`, `warrant=verified_mechanical|verified_human`)
+- **Unverified working assumptions** (`standing=in`, `warrant=model_only|unverified|stale`)
+- **Context clashes** (`standing=contested`, with witness refs; `--fail-on-clash` blocks launch)
+- **Rewound / invalidated** (`standing=out`, 1-line tombstones only — poisoned payloads are dropped)
+
+When `catbus guard` runs with `--policy` or `--audit-json`, the child receives
+`CATBUS_PROJECTION_FILE` (always) and `CATBUS_PROJECTION` (when under 64 KiB).
+
 ## Paste Into Agent Instructions
 ```text
 You MUST consume the provided catbus handoff CID before starting work.

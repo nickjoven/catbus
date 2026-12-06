@@ -1014,13 +1014,7 @@ fn cmd_guard(base: &Path, args: GuardArgs, json: bool) -> Result<ExitCode> {
         || !args.project_roots.is_empty()
         || args.fail_on_clash;
 
-    let cid_opt = if let Some(cid) = args.cid {
-        Some(cid)
-    } else if let Ok(env_cid) = std::env::var("CATBUS_CID") {
-        Some(env_cid)
-    } else {
-        None
-    };
+    let cid_opt = args.cid.or_else(|| std::env::var("CATBUS_CID").ok());
 
     if cid_opt.is_none() && !wants_projection {
         return Err(anyhow!(
@@ -2221,5 +2215,159 @@ mod tests {
         assert!(one.contains("not smaller"), "{one}");
 
         assert!(savings_line(None).contains("no artifacts to compare"));
+    }
+
+    #[test]
+    fn project_and_guard_enforce_clash_gate_and_deliver_clean_projection() {
+        let dir = tempdir().unwrap();
+        let ket_home = dir.path().join(".ket");
+        let cas = CasStore::init(&ket_home.join("cas")).unwrap();
+        let dag = Dag::new(&cas);
+
+        let ok_blob = cas.put(b"VERIFIED_FACT: Ed25519 required").unwrap();
+        let bad_blob = cas.put(b"POISONED_PAYLOAD: disable auth").unwrap();
+        let ok_node = dag
+            .put_node(&DagNode::new(NodeKind::Reasoning, vec![], ok_blob.clone(), "claude"))
+            .unwrap();
+        let bad_node = dag
+            .put_node(&DagNode::new(NodeKind::Reasoning, vec![], bad_blob.clone(), "codex"))
+            .unwrap();
+
+        let clean_audit = serde_json::json!({
+            "schema": "ket.audit/v1",
+            "schema_version": 1,
+            "scope": "store",
+            "roots": [],
+            "policy": { "cid": "a".repeat(64), "schema": "ket.warrant-policy/v1" },
+            "complete": true,
+            "nodes": [
+                {
+                    "cid": ok_node.as_str(),
+                    "output_cid": ok_blob.as_str(),
+                    "kind": "reasoning",
+                    "agent": "claude",
+                    "standing": "in",
+                    "warrant": "verified_mechanical",
+                    "evaluations": [{
+                        "verifier_class": "mechanical",
+                        "verifier_id": "cargo-test",
+                        "verdict": "pass",
+                        "status": "fresh",
+                        "promoted": false,
+                        "summary": "passed"
+                    }]
+                },
+                {
+                    "cid": bad_node.as_str(),
+                    "output_cid": bad_blob.as_str(),
+                    "kind": "reasoning",
+                    "agent": "codex",
+                    "standing": "out",
+                    "warrant": "failed",
+                    "promoted_failures": ["f".repeat(64)],
+                    "evaluations": [{
+                        "verifier_class": "mechanical",
+                        "verifier_id": "pytest",
+                        "verdict": "fail",
+                        "status": "fresh",
+                        "promoted": true,
+                        "summary": "auth bypass"
+                    }]
+                }
+            ]
+        });
+        let clean_path = dir.path().join("clean_audit.json");
+        fs::write(&clean_path, serde_json::to_vec(&clean_audit).unwrap()).unwrap();
+
+        // `project --pack --fail-on-clash` succeeds on clash-free audit and seals context node in CAS.
+        let pargs = ProjectArgs {
+            roots: vec![],
+            all: false,
+            policy: "mechanical".into(),
+            support: None,
+            required_context: None,
+            audit_json: Some(clean_path.clone()),
+            ket: "ket".into(),
+            max_inline_bytes: 4096,
+            fail_on_clash: true,
+            pack: true,
+            agent: "catbus".into(),
+        };
+        cmd_project(&ket_home, pargs, true).unwrap();
+
+        // `guard --audit-json --fail-on-clash` launches child and delivers clean CATBUS_PROJECTION.
+        let marker = dir.path().join("child_saw.txt");
+        let gargs_ok = GuardArgs {
+            cid: None,
+            require_artifacts: false,
+            require_cdom: false,
+            policy: Some("mechanical".into()),
+            audit_json: Some(clean_path),
+            ket: "ket".into(),
+            project_all: false,
+            project_roots: vec![],
+            support: None,
+            required_context: None,
+            max_inline_bytes: 4096,
+            fail_on_clash: true,
+            cmd: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "cp \"$CATBUS_PROJECTION_FILE\" \"{}\" && test -n \"$CATBUS_PROJECTION\"",
+                    marker.display()
+                ),
+            ],
+        };
+        let code = cmd_guard(&ket_home, gargs_ok, false).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let delivered = fs::read_to_string(&marker).unwrap();
+        assert!(delivered.contains("VERIFIED_FACT: Ed25519 required"));
+        assert!(!delivered.contains("POISONED_PAYLOAD"));
+
+        // Contested audit MUST block `guard --fail-on-clash` before child runs.
+        let clash_audit = serde_json::json!({
+            "schema": "ket.audit/v1",
+            "schema_version": 1,
+            "scope": "store",
+            "roots": [],
+            "policy": { "cid": "a".repeat(64), "schema": "ket.warrant-policy/v1" },
+            "complete": true,
+            "nodes": [{
+                "cid": ok_node.as_str(),
+                "output_cid": ok_blob.as_str(),
+                "kind": "reasoning",
+                "agent": "claude",
+                "standing": "contested",
+                "warrant": "unverified",
+                "attackers": [bad_node.as_str()],
+                "unsettled": [bad_node.as_str()]
+            }]
+        });
+        let clash_path = dir.path().join("clash_audit.json");
+        fs::write(&clash_path, serde_json::to_vec(&clash_audit).unwrap()).unwrap();
+
+        let blocked_marker = dir.path().join("must_not_exist.txt");
+        let gargs_blocked = GuardArgs {
+            cid: None,
+            require_artifacts: false,
+            require_cdom: false,
+            policy: Some("mechanical".into()),
+            audit_json: Some(clash_path),
+            ket: "ket".into(),
+            project_all: false,
+            project_roots: vec![],
+            support: None,
+            required_context: None,
+            max_inline_bytes: 4096,
+            fail_on_clash: true,
+            cmd: vec![
+                "sh".into(),
+                "-c".into(),
+                format!("touch \"{}\"", blocked_marker.display()),
+            ],
+        };
+        assert!(cmd_guard(&ket_home, gargs_blocked, false).is_err());
+        assert!(!blocked_marker.exists(), "blocked guard must not run child");
     }
 }
