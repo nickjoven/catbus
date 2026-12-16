@@ -2389,4 +2389,115 @@ mod tests {
         assert!(cmd_guard(&ket_home, gargs_blocked, false).is_err());
         assert!(!blocked_marker.exists(), "blocked guard must not run child");
     }
+
+    fn audit_json_text(nodes: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "ket.audit/v1",
+            "schema_version": 1,
+            "scope": "store",
+            "roots": [],
+            "policy": { "cid": "a".repeat(64), "schema": "ket.warrant-policy/v1" },
+            "complete": true,
+            "nodes": nodes,
+        }))
+        .unwrap()
+    }
+
+    fn project_args_for(audit_json: PathBuf) -> ProjectArgs {
+        ProjectArgs {
+            roots: vec![],
+            all: false,
+            policy: "mechanical".into(),
+            support: None,
+            required_context: None,
+            audit_json: Some(audit_json),
+            ket: "ket".into(),
+            max_inline_bytes: 4096,
+            fail_on_clash: false,
+            pack: false,
+            agent: "catbus".into(),
+        }
+    }
+
+    fn guard_args_for(audit_json: PathBuf, cmd: Vec<String>) -> GuardArgs {
+        GuardArgs {
+            cid: None,
+            require_artifacts: false,
+            require_cdom: false,
+            policy: None,
+            audit_json: Some(audit_json),
+            ket: "ket".into(),
+            project_all: false,
+            project_roots: vec![],
+            support: None,
+            required_context: None,
+            max_inline_bytes: 4096,
+            fail_on_clash: false,
+            cmd,
+        }
+    }
+
+    /// Regression: an `--audit-json` file whose `output_cid` (or node `cid`)
+    /// is a path made `project`, `project --pack` and `guard` read a file
+    /// outside the store. They now refuse the report, store nothing and do
+    /// not launch the guarded command.
+    #[test]
+    fn project_and_guard_refuse_audit_cids_that_are_paths() {
+        let dir = tempdir().unwrap();
+        let ket_home = dir.path().join(".ket");
+        let cas = CasStore::init(&ket_home.join("cas")).unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "OUTSIDE_STORE_MARKER").unwrap();
+        let absolute = outside.to_str().unwrap().to_string();
+        let traversal = "../../outside.txt".to_string();
+        assert!(cas.root().join(&absolute).is_file());
+        assert!(cas.root().join(&traversal).is_file());
+        let blobs_before = cas.list().unwrap().len();
+
+        let good = "1".repeat(64);
+        let cases = [
+            (good.as_str(), absolute.as_str(), "nodes[0].output_cid"),
+            (good.as_str(), traversal.as_str(), "nodes[0].output_cid"),
+            (absolute.as_str(), good.as_str(), "nodes[0].cid"),
+            (traversal.as_str(), good.as_str(), "nodes[0].cid"),
+        ];
+        for (i, (cid, output_cid, field)) in cases.into_iter().enumerate() {
+            let audit = audit_json_text(serde_json::json!([{
+                "cid": cid,
+                "output_cid": output_cid,
+                "kind": "reasoning",
+                "agent": "claude",
+                "standing": "in",
+                "warrant": "verified_mechanical"
+            }]));
+            let path = dir.path().join(format!("hostile-{i}.json"));
+            fs::write(&path, audit).unwrap();
+
+            let mut pargs = project_args_for(path.clone());
+            pargs.pack = true;
+            let err = cmd_project(&ket_home, pargs, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{err}");
+            assert!(err.contains("not a content id"), "{err}");
+
+            let marker = dir.path().join(format!("child-ran-{i}"));
+            let gargs = guard_args_for(
+                path,
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("touch \"{}\"", marker.display()),
+                ],
+            );
+            let err = cmd_guard(&ket_home, gargs, false).unwrap_err().to_string();
+            assert!(err.contains(field), "{err}");
+            assert!(!marker.exists(), "guard must not run the child");
+        }
+        assert_eq!(
+            cas.list().unwrap().len(),
+            blobs_before,
+            "a refused report must not store a projection"
+        );
+    }
 }
