@@ -53,7 +53,8 @@ enum Command {
     Validate(ValidateArgs),
     /// Validate + emit handoff and then run a command
     Guard(GuardArgs),
-    /// Compile a warrant-aware, non-poisoned working context from ket dag audit
+    /// Compile a warrant-aware working context from a ket.audit/v1 report
+    /// (--audit-json, or a live `ket dag audit` where the ket build has it)
     Project(ProjectArgs),
     /// Report bytes and estimated tokens: handoff block vs. the full artifacts
     Stats(StatsArgs),
@@ -186,7 +187,9 @@ struct GuardArgs {
     #[arg(long, conflicts_with_all = ["policy", "project_all", "project_roots", "support", "required_context"])]
     audit_json: Option<PathBuf>,
 
-    /// Path to ket executable when running live `ket dag audit` (env: KET_BIN)
+    /// Path to ket executable when running live `ket dag audit` (env: KET_BIN).
+    /// Needs a ket build with the evaluation-warrant audit; no tagged ket
+    /// release has it (checked up to v0.3.0). Not used with --audit-json.
     #[arg(long, default_value = "ket", env = "KET_BIN")]
     ket: String,
 
@@ -250,7 +253,9 @@ struct ProjectArgs {
     #[arg(long, conflicts_with_all = ["roots", "all", "policy", "support", "required_context"])]
     audit_json: Option<PathBuf>,
 
-    /// Path to ket executable (env: KET_BIN)
+    /// Path to ket executable (env: KET_BIN). Needs a ket build with the
+    /// evaluation-warrant audit (`ket dag audit`); no tagged ket release has
+    /// it (checked up to v0.3.0). Not used with --audit-json.
     #[arg(long, default_value = "ket", env = "KET_BIN")]
     ket: String,
 
