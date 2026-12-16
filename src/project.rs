@@ -8,13 +8,25 @@
 //! 2. **Unverified working assumptions** (`standing == in`, `warrant == model_only | unverified | stale | failed`)
 //! 3. **Context clashes** (`standing == contested` with unsettled/attacker witness refs)
 //! 4. **Rewound / invalidated tombstones** (`standing == out` — 1-line reason only;
-//!    the poisoned content payload is never inlined)
+//!    an `out` node's payload is never read)
 //! 5. **Evidence gaps** (`standing == unknown` with missing support parents)
+//!
+//! What "never inlined" covers. An `out` node contributes a tombstone and
+//! nothing else. A stored projection (`project --pack`) is a node whose payload
+//! is a copy of other nodes' payloads as they stood when it was stored, and its
+//! own standing says nothing about theirs: it has no edge to the contested
+//! nodes it covered, and under `support: any` it outlives a rewound parent. So
+//! a payload that is itself a projection is never inlined, whatever the report
+//! says about its node (see [`is_stored_projection`]). What this module does
+//! not do is track content: if another node that stands carries the same bytes
+//! as a rewound one, they are inlined under that node, which is ket's
+//! claim-level rule (a claim is `in` while any derivation of it is).
 //!
 //! The audit report is untrusted input, whichever way it arrives: every field
 //! this module consumes is checked by [`validate_audit`] before anything is
-//! read from the store or rendered. `ket dag audit` itself is not part of any
-//! tagged ket release yet (see [`KET_AUDIT_REQUIREMENT`]).
+//! read from the store or rendered. That makes a report safe to parse; it does
+//! not make it true. A saved report can state any standing it likes. `ket dag audit` itself is not
+//! part of any tagged ket release yet (see [`KET_AUDIT_REQUIREMENT`]).
 
 use crate::is_well_formed_cid;
 use anyhow::{anyhow, Context, Result};
@@ -30,6 +42,13 @@ pub const KET_AUDIT_REQUIREMENT: &str = "live projection needs a ket build that 
      evaluation-warrant audit (`ket dag audit`); no tagged ket release has it (checked up to \
      v0.3.0). Point --ket / KET_BIN at such a build, or pass --audit-json <file> to project a \
      saved ket.audit/v1 report";
+
+/// First line of a rendered projection block.
+const RENDER_BEGIN: &str = "BEGIN CATBUS PROJECTION";
+
+/// Note on an entry whose payload is a stored projection.
+const WITHHELD_PROJECTION: &str = "stored catbus projection, never inlined: the nodes it \
+     covered are projected from the current audit";
 
 /// Node standings this module knows how to place in a section.
 const STANDINGS: [&str; 4] = ["in", "out", "contested", "unknown"];
@@ -105,6 +124,9 @@ pub struct ProjectedItem {
     pub byte_len: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Why there is no `preview`, when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
     pub verifiers: Vec<String>,
 }
 
@@ -118,6 +140,9 @@ pub struct ClashItem {
     pub unsettled: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// Why there is no `preview`, when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,26 +386,91 @@ fn ket_has_dag_audit(ket_bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A node's payload as the projection will show it: inlined (`preview`), or
+/// not, with the reason (`withheld`).
+struct Payload {
+    byte_len: Option<usize>,
+    preview: Option<String>,
+    withheld: Option<String>,
+}
+
+/// Whether a blob is a projection: the JSON that `project --pack` stores (or
+/// `--json project` prints), or a rendered projection block.
+///
+/// Decided from the bytes, not from what the audit report says about the node
+/// (kind, meta), because the report is untrusted and the bytes are what would
+/// be inlined. Text that looks like projection JSON but does not parse counts
+/// as one: what it holds cannot be established, so it is not inlined.
+fn is_stored_projection(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if text.starts_with(RENDER_BEGIN) {
+        return true;
+    }
+    if !text.starts_with('{') || !text.contains("catbus.projection/") {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(doc) => doc
+            .get("schema")
+            .and_then(|schema| schema.as_str())
+            .is_some_and(|schema| schema.starts_with("catbus.projection/")),
+        Err(_) => true,
+    }
+}
+
 /// Read a node's payload for inlining. `output_cid` is checked again here, at
 /// the one place this module turns audit input into a store lookup, so no
-/// caller can reach the store with a string that is not a CID.
-fn bounded_preview(
-    cas: &CasStore,
-    output_cid: &str,
-    max_inline_bytes: usize,
-) -> Result<(Option<usize>, Option<String>)> {
+/// caller can reach the store with a string that is not a CID. A stored
+/// projection is never inlined.
+fn bounded_preview(cas: &CasStore, output_cid: &str, max_inline_bytes: usize) -> Result<Payload> {
     require_cid(output_cid, "output_cid")?;
     let cid = Cid::from(output_cid);
-    let Ok(bytes) = cas.get(&cid) else {
-        return Ok((None, None));
+    let withheld = |byte_len: Option<usize>, why: String| Payload {
+        byte_len,
+        preview: None,
+        withheld: Some(why),
+    };
+    let bytes = match cas.get(&cid) {
+        Ok(bytes) => bytes,
+        Err(_) if cas.exists(&cid) => {
+            return Ok(withheld(
+                None,
+                "payload could not be read from the store".to_string(),
+            ))
+        }
+        Err(_) => return Ok(withheld(None, "payload not in the store".to_string())),
     };
     let len = bytes.len();
+    if is_stored_projection(&bytes) {
+        return Ok(withheld(Some(len), WITHHELD_PROJECTION.to_string()));
+    }
     if len <= max_inline_bytes {
         if let Ok(text) = String::from_utf8(bytes) {
-            return Ok((Some(len), Some(text.trim().to_string())));
+            return Ok(Payload {
+                byte_len: Some(len),
+                preview: Some(text.trim().to_string()),
+                withheld: None,
+            });
         }
     }
-    Ok((Some(len), None))
+    Ok(withheld(
+        Some(len),
+        format!("ref only: {len} bytes; fetch via `ket get {output_cid}`"),
+    ))
+}
+
+/// The lines under an entry: its payload, or why there is none.
+fn push_payload(out: &mut String, preview: Option<&str>, withheld: Option<&str>) {
+    if let Some(preview) = preview {
+        for line in preview.lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+    } else if let Some(why) = withheld {
+        out.push_str(&format!("    ({why})\n"));
+    }
 }
 
 /// First 12 bytes of a CID for display. Never panics: a string that cannot be
@@ -397,8 +487,8 @@ fn rewind_reason(node: &AuditNodeInput) -> String {
             if ev.promoted {
                 summaries.push(format!(
                     "{}({}): {}",
-                    ev.verifier_id,
-                    ev.verifier_class,
+                    &ev.verifier_id,
+                    &ev.verifier_class,
                     if one_line(&ev.summary).is_empty() {
                         "failed".to_string()
                     } else {
@@ -468,14 +558,14 @@ pub fn build_projection(
     for n in &nodes {
         match n.standing.as_str() {
             "in" => {
-                let (byte_len, preview) = bounded_preview(cas, &n.output_cid, max_inline_bytes)?;
+                let payload = bounded_preview(cas, &n.output_cid, max_inline_bytes)?;
                 let mut verifiers: Vec<String> = n
                     .evaluations
                     .iter()
                     .map(|e| {
                         format!(
                             "{}({}:{}:{})",
-                            e.verifier_id, e.verifier_class, e.verdict, e.status
+                            &e.verifier_id, &e.verifier_class, &e.verdict, &e.status
                         )
                     })
                     .collect();
@@ -486,8 +576,9 @@ pub fn build_projection(
                     kind: n.kind.clone(),
                     agent: n.agent.clone(),
                     warrant: n.warrant.clone(),
-                    byte_len,
-                    preview,
+                    byte_len: payload.byte_len,
+                    preview: payload.preview,
+                    withheld: payload.withheld,
                     verifiers,
                 };
                 if matches!(n.warrant.as_str(), "verified_mechanical" | "verified_human") {
@@ -497,7 +588,7 @@ pub fn build_projection(
                 }
             }
             "contested" => {
-                let (_, preview) = bounded_preview(cas, &n.output_cid, max_inline_bytes)?;
+                let payload = bounded_preview(cas, &n.output_cid, max_inline_bytes)?;
                 clashes.push(ClashItem {
                     cid: n.cid.clone(),
                     output_cid: n.output_cid.clone(),
@@ -505,11 +596,12 @@ pub fn build_projection(
                     warrant: n.warrant.clone(),
                     attackers: n.attackers.clone(),
                     unsettled: n.unsettled.clone(),
-                    preview,
+                    preview: payload.preview,
+                    withheld: payload.withheld,
                 });
             }
             "out" => {
-                // Intentionally NEVER inline content of invalidated/poisoned nodes.
+                // The payload of an invalidated node is never read, let alone inlined.
                 rewound.push(RewoundTombstone {
                     cid: n.cid.clone(),
                     output_cid: n.output_cid.clone(),
@@ -552,13 +644,31 @@ pub fn build_projection(
     })
 }
 
+/// One entry of the two `standing=in` sections.
+fn push_item(out: &mut String, item: &ProjectedItem) {
+    out.push_str(&format!(
+        "- [{}] node={} blob={} agent={} kind={}",
+        &item.warrant,
+        short_cid(&item.cid),
+        short_cid(&item.output_cid),
+        &item.agent,
+        &item.kind
+    ));
+    if !item.verifiers.is_empty() {
+        out.push_str(&format!(" verifiers=[{}]", item.verifiers.join(", ")));
+    }
+    out.push('\n');
+    push_payload(out, item.preview.as_deref(), item.withheld.as_deref());
+}
+
 /// Render a deterministic, prefix-stable prompt block for downstream LLMs.
 pub fn render_projection(p: &ProjectionPacket) -> String {
     let mut out = String::new();
-    out.push_str("BEGIN CATBUS PROJECTION\n");
-    out.push_str(&format!("schema: {}\n", p.schema));
-    out.push_str(&format!("policy_cid: {}\n", p.policy_cid));
-    out.push_str(&format!("scope: {} complete: {}\n", p.scope, p.complete));
+    out.push_str(RENDER_BEGIN);
+    out.push('\n');
+    out.push_str(&format!("schema: {}\n", &p.schema));
+    out.push_str(&format!("policy_cid: {}\n", &p.policy_cid));
+    out.push_str(&format!("scope: {} complete: {}\n", &p.scope, p.complete));
     out.push_str(&format!(
         "counts: verified={} unverified={} clashes={} rewound={} gaps={}\n",
         p.verified.len(),
@@ -573,28 +683,7 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
         out.push_str("(none)\n");
     } else {
         for item in &p.verified {
-            out.push_str(&format!(
-                "- [{}] node={} blob={} agent={} kind={}",
-                item.warrant,
-                short_cid(&item.cid),
-                short_cid(&item.output_cid),
-                item.agent,
-                item.kind
-            ));
-            if !item.verifiers.is_empty() {
-                out.push_str(&format!(" verifiers=[{}]", item.verifiers.join(", ")));
-            }
-            out.push('\n');
-            if let Some(preview) = &item.preview {
-                for line in preview.lines() {
-                    out.push_str(&format!("    {line}\n"));
-                }
-            } else if let Some(len) = item.byte_len {
-                out.push_str(&format!(
-                    "    (ref only: {} bytes; fetch via `ket get {}`)\n",
-                    len, item.output_cid
-                ));
-            }
+            push_item(&mut out, item);
         }
     }
 
@@ -603,28 +692,7 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
         out.push_str("(none)\n");
     } else {
         for item in &p.unverified {
-            out.push_str(&format!(
-                "- [{}] node={} blob={} agent={} kind={}",
-                item.warrant,
-                short_cid(&item.cid),
-                short_cid(&item.output_cid),
-                item.agent,
-                item.kind
-            ));
-            if !item.verifiers.is_empty() {
-                out.push_str(&format!(" verifiers=[{}]", item.verifiers.join(", ")));
-            }
-            out.push('\n');
-            if let Some(preview) = &item.preview {
-                for line in preview.lines() {
-                    out.push_str(&format!("    {line}\n"));
-                }
-            } else if let Some(len) = item.byte_len {
-                out.push_str(&format!(
-                    "    (ref only: {} bytes; fetch via `ket get {}`)\n",
-                    len, item.output_cid
-                ));
-            }
+            push_item(&mut out, item);
         }
     }
 
@@ -635,10 +703,10 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
         for c in &p.clashes {
             out.push_str(&format!(
                 "- [clash:{}] node={} blob={} agent={} attackers=[{}] unsettled=[{}]\n",
-                c.warrant,
+                &c.warrant,
                 short_cid(&c.cid),
                 short_cid(&c.output_cid),
-                c.agent,
+                &c.agent,
                 c.attackers
                     .iter()
                     .map(|x| short_cid(x))
@@ -650,11 +718,7 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
                     .collect::<Vec<_>>()
                     .join(",")
             ));
-            if let Some(preview) = &c.preview {
-                for line in preview.lines() {
-                    out.push_str(&format!("    {line}\n"));
-                }
-            }
+            push_payload(&mut out, c.preview.as_deref(), c.withheld.as_deref());
         }
     }
 
@@ -665,10 +729,10 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
         for r in &p.rewound {
             out.push_str(&format!(
                 "- [out:{}] node={} agent={} reason: {}\n",
-                r.warrant,
+                &r.warrant,
                 short_cid(&r.cid),
-                r.agent,
-                r.reason
+                &r.agent,
+                &r.reason
             ));
         }
     }
@@ -679,7 +743,7 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
             out.push_str(&format!(
                 "- node={} agent={} missing=[{}]\n",
                 short_cid(&g.cid),
-                g.agent,
+                &g.agent,
                 g.support_missing
                     .iter()
                     .map(|x| short_cid(x))
@@ -1222,5 +1286,226 @@ mod tests {
             run_ket_audit("true", dir.path(), &[], true, "mechanical", None, None).unwrap_err()
         );
         assert!(err.contains("not a usable ket.audit/v1 report"), "{err}");
+    }
+
+    #[test]
+    fn recognises_a_stored_projection_by_its_bytes() {
+        let dir = tempdir().unwrap();
+        let cas = CasStore::init(&dir.path().join("cas")).unwrap();
+        let blob = cas.put(b"a note").unwrap();
+        let audit = one_node_audit(plain_node(blob.as_str(), "in", "model_only"));
+        let packet = build_projection(&cas, &audit, 4096).unwrap();
+
+        // What `--pack` stores, what `--json project` prints, the rendered block.
+        let canonical = packet.to_canonical_bytes().unwrap();
+        assert!(is_stored_projection(&canonical));
+        let mut pretty = serde_json::to_value(&packet).unwrap();
+        pretty["node_cid"] = serde_json::json!("1".repeat(64));
+        let pretty = serde_json::to_string_pretty(&pretty).unwrap();
+        assert!(is_stored_projection(pretty.as_bytes()));
+        assert!(is_stored_projection(
+            format!("\u{feff}\n  {pretty}").as_bytes()
+        ));
+        assert!(is_stored_projection(render_projection(&packet).as_bytes()));
+        assert!(is_stored_projection(
+            b"{\"schema\":\"catbus.projection/v2\"}"
+        ));
+        // Cut short: what it holds cannot be established, so it counts.
+        assert!(is_stored_projection(&canonical[..canonical.len() - 5]));
+
+        // Not projections: other JSON (even if it mentions the schema), text, bytes.
+        assert!(!is_stored_projection(b"a note"));
+        assert!(!is_stored_projection(b"{\"schema\":\"ket.audit/v1\"}"));
+        assert!(!is_stored_projection(
+            b"{\"schema\":\"catbus.packet/v1\",\"summary\":\"see the catbus.projection/v1 node\"}"
+        ));
+        assert!(!is_stored_projection(b"notes on catbus.projection/v1"));
+        assert!(!is_stored_projection(&[0xff, 0xfe, b'{']));
+
+        // And a stored projection is never inlined, in either inlining section.
+        for bytes in [canonical.as_slice(), render_projection(&packet).as_bytes()] {
+            let stored = cas.put(bytes).unwrap();
+            for standing in ["in", "contested"] {
+                let audit = one_node_audit(plain_node(stored.as_str(), standing, "unverified"));
+                let again = build_projection(&cas, &audit, 1 << 20).unwrap();
+                let text = render_projection(&again);
+                assert!(!text.contains("a note"), "{text}");
+                assert!(
+                    text.contains("stored catbus projection, never inlined"),
+                    "{text}"
+                );
+                let json = String::from_utf8(again.to_canonical_bytes().unwrap()).unwrap();
+                assert!(!json.contains("a note"), "{json}");
+            }
+        }
+    }
+
+    /// Regression for the round-2 review: a projection stored with `--pack`
+    /// carried a node's payload back into a later projection after that node
+    /// was rewound, right next to its tombstone.
+    ///
+    /// Each case is a real run, captured: `project --all --pack`, then a failed
+    /// mechanical evaluation recorded against one covered node, then the audit
+    /// of the whole store. The `.audit.json` file is that last audit as ket
+    /// printed it (ket's evaluation-warrant branch at 920347b) and the
+    /// `.stored-projection.json` file is the blob `--pack` had stored, byte for
+    /// byte. No ket is needed to run this.
+    ///
+    /// - `a-contested-at-pack`: the node was contested when the projection was
+    ///   stored, so the stored node has no parent edge to it and keeps standing.
+    /// - `b-support-any`: the node was `in` and is a parent of the stored
+    ///   projection; audited with `--support any`, the stored projection keeps
+    ///   standing on its other parent.
+    #[test]
+    fn stored_projection_does_not_re_expose_a_rewound_payload() {
+        struct Case {
+            name: &'static str,
+            audit: &'static [u8],
+            stored: &'static [u8],
+            rewound: &'static [u8],
+            standing: &'static [&'static [u8]],
+        }
+        macro_rules! fixture {
+            ($file:literal) => {
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/rewind-after-pack/",
+                    $file
+                ))
+            };
+        }
+        let cases = [
+            Case {
+                name: "a-contested-at-pack",
+                audit: fixture!("a-contested-at-pack.audit.json"),
+                stored: fixture!("a-contested-at-pack.stored-projection.json"),
+                rewound: b"REWOUND_PAYLOAD_A: rate limit is 100 requests per second",
+                standing: &[
+                    b"rate limit is 10 requests per second",
+                    b"refutation of the 100/s claim, resting on the 10/s claim",
+                ],
+            },
+            Case {
+                name: "b-support-any",
+                audit: fixture!("b-support-any.audit.json"),
+                stored: fixture!("b-support-any.stored-projection.json"),
+                rewound: b"REWOUND_PAYLOAD_B: retries are safe because the endpoint is idempotent",
+                standing: &[b"the endpoint returns 429 when the limit is hit"],
+            },
+        ];
+
+        for case in cases {
+            let name = case.name;
+            let dir = tempdir().unwrap();
+            let cas = CasStore::init(&dir.path().join("cas")).unwrap();
+            let audit_text = std::str::from_utf8(case.audit).unwrap();
+            let rewound_text = std::str::from_utf8(case.rewound).unwrap();
+
+            // The store as it was: every payload, and the stored projection.
+            // Each blob must be one the captured audit names, which also pins
+            // the fixture files byte for byte.
+            for blob in case.standing.iter().chain([&case.rewound, &case.stored]) {
+                let cid = cas.put(blob).unwrap();
+                assert!(
+                    audit_text.contains(cid.as_str()),
+                    "{name}: stray fixture blob"
+                );
+            }
+            // The fixture is the dangerous kind: the stored blob holds the payload.
+            assert!(std::str::from_utf8(case.stored)
+                .unwrap()
+                .contains(rewound_text));
+
+            let audit = parse_audit_json(case.audit).unwrap();
+            let stored_cid = ket_cas::hash_bytes(case.stored);
+            let rewound_cid = ket_cas::hash_bytes(case.rewound);
+            let standing_of = |output: &Cid| {
+                let node = audit.nodes.iter().find(|n| n.output_cid == output.as_str());
+                node.unwrap().standing.clone()
+            };
+            assert_eq!(standing_of(&rewound_cid), "out", "{name}");
+            assert_eq!(standing_of(&stored_cid), "in", "{name}");
+
+            let packet = build_projection(&cas, &audit, 1 << 20).unwrap();
+            let text = render_projection(&packet);
+            let json = String::from_utf8(packet.to_canonical_bytes().unwrap()).unwrap();
+            assert!(!text.contains("REWOUND_PAYLOAD"), "{name}:\n{text}");
+            assert!(!json.contains("REWOUND_PAYLOAD"), "{name}:\n{json}");
+
+            // The node is a tombstone; the stored projection is listed, as a
+            // reference; what still stands is still inlined.
+            assert!(packet
+                .rewound
+                .iter()
+                .any(|r| r.output_cid == rewound_cid.as_str()));
+            let entry = packet
+                .unverified
+                .iter()
+                .find(|i| i.output_cid == stored_cid.as_str())
+                .unwrap_or_else(|| panic!("{name}: stored projection not listed"));
+            assert_eq!(entry.preview, None);
+            assert_eq!(entry.withheld.as_deref(), Some(WITHHELD_PROJECTION));
+            for payload in case.standing {
+                assert!(
+                    text.contains(std::str::from_utf8(payload).unwrap()),
+                    "{name}:\n{text}"
+                );
+            }
+        }
+    }
+
+    /// The limit of "rewound payloads are dropped", as the README states it:
+    /// content is not tracked across nodes. Bytes carried by a rewound node and
+    /// by a standing one are inlined once, under the standing node (ket's
+    /// claim-level rule).
+    #[test]
+    fn same_bytes_under_a_standing_node_are_inlined_there_only() {
+        let dir = tempdir().unwrap();
+        let cas = CasStore::init(&dir.path().join("cas")).unwrap();
+        let blob = cas.put(b"claim derived twice").unwrap();
+        let mut fallen = plain_node(blob.as_str(), "out", "failed");
+        fallen.cid = "3".repeat(64);
+        let mut audit = one_node_audit(plain_node(blob.as_str(), "in", "verified_mechanical"));
+        audit.nodes.push(fallen);
+
+        let packet = build_projection(&cas, &audit, 4096).unwrap();
+        assert_eq!((packet.verified.len(), packet.rewound.len()), (1, 1));
+        let text = render_projection(&packet);
+        assert_eq!(text.matches("claim derived twice").count(), 1, "{text}");
+        let rewound_at = text.find("## REWOUND").unwrap();
+        assert!(text.find("claim derived twice").unwrap() < rewound_at);
+    }
+
+    #[test]
+    fn entry_without_a_payload_says_why() {
+        let dir = tempdir().unwrap();
+        let cas = CasStore::init(&dir.path().join("cas")).unwrap();
+        let big = cas.put(&[b'x'; 200]).unwrap();
+        let binary = cas.put(&[0xff, 0xfe, 0xfd]).unwrap();
+        let absent = "9".repeat(64);
+        let cases = [
+            (
+                absent.as_str(),
+                "    (payload not in the store)".to_string(),
+            ),
+            (
+                big.as_str(),
+                format!("    (ref only: 200 bytes; fetch via `ket get {big}`)"),
+            ),
+            (
+                binary.as_str(),
+                format!("    (ref only: 3 bytes; fetch via `ket get {binary}`)"),
+            ),
+        ];
+        for (output_cid, note) in cases {
+            for standing in ["in", "contested"] {
+                let audit = one_node_audit(plain_node(output_cid, standing, "verified_mechanical"));
+                let text = render_projection(&build_projection(&cas, &audit, 64).unwrap());
+                assert!(
+                    text.lines().any(|l| l == note),
+                    "{standing}: wanted {note:?} in\n{text}"
+                );
+            }
+        }
     }
 }

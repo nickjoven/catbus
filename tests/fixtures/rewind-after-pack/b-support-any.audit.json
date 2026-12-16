@@ -1,0 +1,140 @@
+{
+  "schema": "ket.audit/v1",
+  "schema_version": 1,
+  "scope": "store",
+  "roots": [],
+  "policy": {
+    "cid": "5e95331e84ed0b8509546fd69a546b7c273b1773caec3f60c7f513ea1c5eaff6",
+    "schema": "ket.warrant-policy/v1",
+    "schema_version": 1,
+    "label_policy": {
+      "cid": "8e0d6d5cc086ec431532a495eab3984cbcf3aeb5e67912cf6a4fac5ae421ee71",
+      "schema": "ket.label-policy/v1",
+      "support": "any",
+      "ignore_attacks_by": []
+    },
+    "required_context_cid": null,
+    "trusted_warrant_classes": [
+      "mechanical",
+      "human"
+    ],
+    "promote_fail_to_attack": [
+      "mechanical"
+    ],
+    "require_calibration_for": [
+      "model"
+    ],
+    "ignore_verifiers": []
+  },
+  "complete": true,
+  "counts": {
+    "standing": {
+      "in": 2,
+      "out": 1,
+      "contested": 0,
+      "unknown": 0
+    },
+    "warrant": {
+      "verified_mechanical": 0,
+      "verified_human": 0,
+      "model_only": 0,
+      "failed": 1,
+      "stale": 0,
+      "unverified": 2
+    },
+    "standing_verified": 0,
+    "standing_model_only": 0,
+    "standing_unverified": 2,
+    "invalidated": 1,
+    "contested": 0,
+    "unknown": 0
+  },
+  "missing": [],
+  "nodes": [
+    {
+      "cid": "1faf3728d3e105266c0600b2587a8a017df9fe5a794dc55de9a071a575e330dc",
+      "output_cid": "0230e3596d83c03298c1ec3ed29a395a4a254c18cd3b493152c8f16dd52c196a",
+      "kind": "context",
+      "agent": "catbus",
+      "meta": [
+        [
+          "policy_cid",
+          "de3e8846ac8b71eea023751f28c553d64cb307fa33ce42862d9fb67ed2847d5c"
+        ],
+        [
+          "role",
+          "projection"
+        ],
+        [
+          "schema",
+          "catbus.projection/v1"
+        ]
+      ],
+      "standing": "in",
+      "warrant": "unverified",
+      "support_total": 2,
+      "support_out": [
+        "837593b15e73b8154a60fc55ff1fc8b766200b334b716221c957541ce3c3db20"
+      ],
+      "support_missing": [],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [],
+      "evaluations": []
+    },
+    {
+      "cid": "462d20925e9b3a49fc271edd6274e57aa50abc1d35fc3883b76737d55b4946ce",
+      "output_cid": "3409c8aea4f0a9887b1306a1d97353b3d2344bf66bd5ff0a34db7faebaae43a2",
+      "kind": "reasoning",
+      "agent": "codex",
+      "meta": [],
+      "standing": "in",
+      "warrant": "unverified",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [],
+      "evaluations": []
+    },
+    {
+      "cid": "837593b15e73b8154a60fc55ff1fc8b766200b334b716221c957541ce3c3db20",
+      "output_cid": "4169e5decb456286c8e438a5d64f3d998385e2b537504d77bba125ea12d4b995",
+      "kind": "reasoning",
+      "agent": "claude",
+      "meta": [],
+      "standing": "out",
+      "warrant": "failed",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [
+        "809f2fd43f90314d13fd77bf20d0e3ea88dc374bda89ad29c6920e888c0dad0b"
+      ],
+      "unsettled": [],
+      "evaluations": [
+        {
+          "node_cid": "809f2fd43f90314d13fd77bf20d0e3ea88dc374bda89ad29c6920e888c0dad0b",
+          "eval_cid": "c38d09ce71f85d1d998e02af0d593332356e7ad69289053c07a21c3ddf2b3988",
+          "verifier_class": "mechanical",
+          "verifier_id": "replay",
+          "verdict": "fail",
+          "status": "fresh",
+          "target_edge": null,
+          "context_cid": null,
+          "promoted": true,
+          "summary": "replay produced a duplicate charge"
+        }
+      ]
+    }
+  ],
+  "convergent_claims": []
+}
