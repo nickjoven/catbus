@@ -1,0 +1,246 @@
+{
+  "schema": "ket.audit/v1",
+  "schema_version": 1,
+  "scope": "store",
+  "roots": [],
+  "policy": {
+    "cid": "36daab5c783aa8bf3796ddf70ef14715e478793952e030057148ba74c4f188ad",
+    "schema": "ket.warrant-policy/v1",
+    "schema_version": 1,
+    "label_policy": {
+      "cid": "87ee77fdde2288fa91273d950bd4af8839ebc819fda0460519d2292a02960f1b",
+      "schema": "ket.label-policy/v1",
+      "support": "all",
+      "ignore_attacks_by": []
+    },
+    "required_context_cid": null,
+    "trusted_warrant_classes": [
+      "mechanical",
+      "human"
+    ],
+    "promote_fail_to_attack": [
+      "mechanical",
+      "human"
+    ],
+    "require_calibration_for": [],
+    "ignore_verifiers": []
+  },
+  "complete": false,
+  "counts": {
+    "standing": {
+      "in": 2,
+      "out": 1,
+      "contested": 2,
+      "unknown": 1
+    },
+    "warrant": {
+      "verified_mechanical": 1,
+      "verified_human": 0,
+      "model_only": 1,
+      "failed": 1,
+      "stale": 0,
+      "unverified": 3
+    },
+    "standing_verified": 1,
+    "standing_model_only": 1,
+    "standing_unverified": 0,
+    "invalidated": 1,
+    "contested": 2,
+    "unknown": 1
+  },
+  "missing": [
+    "a60553bcb4c9e02f3644376f4b9e2105649e1081b692607fd2703d360cfba3b8"
+  ],
+  "nodes": [
+    {
+      "cid": "09128f61e97cd31b950919e5f80e892216e349e77a7e73d4bf74fa9e35eff34c",
+      "output_cid": "538ebafda4c2153727d42dd9b2426d0039a8de158817b20379356235f3b345fb",
+      "kind": "reasoning",
+      "agent": "agy",
+      "meta": [
+        [
+          "fixture",
+          "E"
+        ]
+      ],
+      "standing": "contested",
+      "warrant": "unverified",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [
+        "37cef22ee3d4300188b715ce6de7c214ea95cf91f74f0edda8e073bf0906f528"
+      ],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [
+        "37cef22ee3d4300188b715ce6de7c214ea95cf91f74f0edda8e073bf0906f528"
+      ],
+      "evaluations": []
+    },
+    {
+      "cid": "0f4f6037e8795a45bbfaf2bc65e3d63e78a3e3339fa1fe5f83252dd9076ddfd7",
+      "output_cid": "a28f04e10c6456081c4ab57f563500b2f79aabecd8c9e30b29c0a942d695e82b",
+      "kind": "reasoning",
+      "agent": "codex",
+      "meta": [
+        [
+          "fixture",
+          "B"
+        ]
+      ],
+      "standing": "in",
+      "warrant": "model_only",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [],
+      "evaluations": [
+        {
+          "node_cid": "54916e5ae94f5709340035edf0e81523c573fb27213942cd8aeea3d7942f2096",
+          "eval_cid": "35b6359e5a8ffe728dafa6914743e1d0a506cef909145dbf1cd1304ead4f00f1",
+          "verifier_class": "model",
+          "verifier_id": "judge-1",
+          "verdict": "pass",
+          "status": "fresh",
+          "target_edge": null,
+          "context_cid": null,
+          "promoted": false,
+          "summary": "looks plausible"
+        }
+      ]
+    },
+    {
+      "cid": "37cef22ee3d4300188b715ce6de7c214ea95cf91f74f0edda8e073bf0906f528",
+      "output_cid": "e88649f84cd7a927ede23841179a1ec59113c2b080edebb99547f47345915707",
+      "kind": "reasoning",
+      "agent": "claude",
+      "meta": [
+        [
+          "fixture",
+          "D"
+        ]
+      ],
+      "standing": "contested",
+      "warrant": "unverified",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [
+        "09128f61e97cd31b950919e5f80e892216e349e77a7e73d4bf74fa9e35eff34c"
+      ],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [
+        "09128f61e97cd31b950919e5f80e892216e349e77a7e73d4bf74fa9e35eff34c"
+      ],
+      "evaluations": []
+    },
+    {
+      "cid": "5d6c0af62b6c663cb3fd4d52c9a12caf1ef5dc17c58f52dad527ca45c874ff5d",
+      "output_cid": "ac3214a2dc469de0a069c42a6cda6f14f6d391f14a7acc7bffb0744f50d4f4c5",
+      "kind": "reasoning",
+      "agent": "claude",
+      "meta": [
+        [
+          "fixture",
+          "F"
+        ]
+      ],
+      "standing": "unknown",
+      "warrant": "unverified",
+      "support_total": 1,
+      "support_out": [],
+      "support_missing": [
+        "a60553bcb4c9e02f3644376f4b9e2105649e1081b692607fd2703d360cfba3b8"
+      ],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [],
+      "evaluations": []
+    },
+    {
+      "cid": "a908d40f3761739b31a5648324780461ff23e318b4b2fd5f0b0a678e85960ba4",
+      "output_cid": "8777e9e4b37c59ba0338d0c99cd1f59be8229464f4a57d6e5e2e07b7c3384555",
+      "kind": "code",
+      "agent": "codex",
+      "meta": [
+        [
+          "fixture",
+          "C"
+        ]
+      ],
+      "standing": "out",
+      "warrant": "failed",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [
+        "4000b5ed150ba9d377a8a625d896c7e24142f866348c80c6679ef474b5e7a05c"
+      ],
+      "unsettled": [],
+      "evaluations": [
+        {
+          "node_cid": "4000b5ed150ba9d377a8a625d896c7e24142f866348c80c6679ef474b5e7a05c",
+          "eval_cid": "a69dc79090c87c6832768b45e75cd937f134488b7ee46c81bf769315761987a3",
+          "verifier_class": "mechanical",
+          "verifier_id": "pytest",
+          "verdict": "fail",
+          "status": "fresh",
+          "target_edge": null,
+          "context_cid": null,
+          "promoted": true,
+          "summary": "auth bypass in test_login"
+        }
+      ]
+    },
+    {
+      "cid": "f7d910c4d930e7e14a02c39f77bf783db15c2f65804677192a8526ff5278bf13",
+      "output_cid": "6610a622c93a8b783f81e836b15b67f8ed3ca59e912c48810c76dc6652cf5111",
+      "kind": "reasoning",
+      "agent": "claude",
+      "meta": [
+        [
+          "fixture",
+          "A"
+        ]
+      ],
+      "standing": "in",
+      "warrant": "verified_mechanical",
+      "support_total": 0,
+      "support_out": [],
+      "support_missing": [],
+      "attackers": [],
+      "attackers_in": [],
+      "attackers_ignored": [],
+      "promoted_failures": [],
+      "unsettled": [],
+      "evaluations": [
+        {
+          "node_cid": "122b19c1c366fefe478dc6313d78fe70e629eeeed43a9ee70f1a9e19eab31d96",
+          "eval_cid": "54d8dafa08f7a8fc2f17c0b33f537db242ed3e722865ec60fef5f92cae45b323",
+          "verifier_class": "mechanical",
+          "verifier_id": "cargo-test",
+          "verdict": "pass",
+          "status": "fresh",
+          "target_edge": null,
+          "context_cid": null,
+          "promoted": false,
+          "summary": "42 tests passed"
+        }
+      ]
+    }
+  ],
+  "convergent_claims": []
+}
