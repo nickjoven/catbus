@@ -971,7 +971,10 @@ fn cmd_project(base: &Path, args: ProjectArgs, json: bool) -> Result<()> {
         let _ = append_log(
             base,
             "catbus:project",
-            &format!("node={} content={} policy={}", node_cid, content_cid, packet.policy_cid),
+            &format!(
+                "node={} content={} policy={}",
+                node_cid, content_cid, packet.policy_cid
+            ),
         );
         stored_node_cid = Some(node_cid.as_str().to_string());
         stored_content_cid = Some(content_cid.as_str().to_string());
@@ -981,10 +984,16 @@ fn cmd_project(base: &Path, args: ProjectArgs, json: bool) -> Result<()> {
         let mut val = serde_json::to_value(&packet)?;
         if let Some(obj) = val.as_object_mut() {
             if let Some(nc) = &stored_node_cid {
-                obj.insert("node_cid".to_string(), serde_json::Value::String(nc.clone()));
+                obj.insert(
+                    "node_cid".to_string(),
+                    serde_json::Value::String(nc.clone()),
+                );
             }
             if let Some(cc) = &stored_content_cid {
-                obj.insert("content_cid".to_string(), serde_json::Value::String(cc.clone()));
+                obj.insert(
+                    "content_cid".to_string(),
+                    serde_json::Value::String(cc.clone()),
+                );
             }
         }
         println!("{}", serde_json::to_string_pretty(&val)?);
@@ -2227,10 +2236,20 @@ mod tests {
         let ok_blob = cas.put(b"VERIFIED_FACT: Ed25519 required").unwrap();
         let bad_blob = cas.put(b"POISONED_PAYLOAD: disable auth").unwrap();
         let ok_node = dag
-            .put_node(&DagNode::new(NodeKind::Reasoning, vec![], ok_blob.clone(), "claude"))
+            .put_node(&DagNode::new(
+                NodeKind::Reasoning,
+                vec![],
+                ok_blob.clone(),
+                "claude",
+            ))
             .unwrap();
         let bad_node = dag
-            .put_node(&DagNode::new(NodeKind::Reasoning, vec![], bad_blob.clone(), "codex"))
+            .put_node(&DagNode::new(
+                NodeKind::Reasoning,
+                vec![],
+                bad_blob.clone(),
+                "codex",
+            ))
             .unwrap();
 
         let clean_audit = serde_json::json!({
