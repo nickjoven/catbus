@@ -18,7 +18,7 @@ So catbus only builds when the `ket` workspace is a sibling directory
 (always true in this sandbox). Network-free build, tracks in-tree ket.
 
 ```sh
-cd /home/njoven/AI/sandbox/catbus
+cd ~/AI/sandbox/catbus
 cargo build --release
 ln -s "$PWD/target/release/catbus" ~/.local/bin/catbus   # PATH parity with ket
 ```
@@ -56,7 +56,7 @@ never transfer "through" it. It only proves a network path exists.
 `--file` is OPTIONAL (repeat for multiple, or omit). `$NODE` is auto-captured.
 
 ```sh
-KH=/home/njoven/AI/sandbox/harmonics/.ket
+KH=~/AI/sandbox/harmonics/.ket
 
 NODE=$(catbus --ket-home "$KH" pack \
   --title "task X" \
@@ -66,12 +66,12 @@ NODE=$(catbus --ket-home "$KH" pack \
 echo "NODE=$NODE"            # the CID you give the receiver
 
 # Transport A — git (preferred when the repo has a remote):
-git -C /home/njoven/AI/sandbox/harmonics add .ket
-git -C /home/njoven/AI/sandbox/harmonics commit -m "handoff packet $NODE"
-git -C /home/njoven/AI/sandbox/harmonics push          # ask before pushing
+git -C ~/AI/sandbox/harmonics add .ket
+git -C ~/AI/sandbox/harmonics commit -m "handoff packet $NODE"
+git -C ~/AI/sandbox/harmonics push          # ask before pushing
 
 # Transport B — whole substrate tarball (no shared remote):
-tar czf handoff.tgz -C /home/njoven/AI/sandbox/harmonics .ket
+tar czf handoff.tgz -C ~/AI/sandbox/harmonics .ket
 
 # Transport C — surgical subgraph (NOTE the artifact-blob gotcha above):
 ket --home "$KH" export "$NODE" -o bundle.json
