@@ -205,7 +205,11 @@ pub fn run_ket_audit(
     parse_audit_json(&output.stdout)
 }
 
-fn bounded_preview(cas: &CasStore, output_cid: &str, max_inline_bytes: usize) -> (Option<usize>, Option<String>) {
+fn bounded_preview(
+    cas: &CasStore,
+    output_cid: &str,
+    max_inline_bytes: usize,
+) -> (Option<usize>, Option<String>) {
     let cid = Cid::from(output_cid);
     let Ok(bytes) = cas.get(&cid) else {
         return (None, None);
@@ -322,10 +326,7 @@ pub fn build_projection(
                     preview,
                     verifiers,
                 };
-                if matches!(
-                    n.warrant.as_str(),
-                    "verified_mechanical" | "verified_human"
-                ) {
+                if matches!(n.warrant.as_str(), "verified_mechanical" | "verified_human") {
                     verified.push(item);
                 } else {
                     unverified.push(item);
@@ -464,7 +465,9 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
     }
 
     if !p.clashes.is_empty() {
-        out.push_str("\n## CONTEXT CLASHES (standing=contested — resolve before relying on these)\n");
+        out.push_str(
+            "\n## CONTEXT CLASHES (standing=contested — resolve before relying on these)\n",
+        );
         for c in &p.clashes {
             out.push_str(&format!(
                 "- [clash:{}] node={} blob={} agent={} attackers=[{}] unsettled=[{}]\n",
@@ -492,7 +495,9 @@ pub fn render_projection(p: &ProjectionPacket) -> String {
     }
 
     if !p.rewound.is_empty() {
-        out.push_str("\n## REWOUND / INVALIDATED (standing=out — payloads dropped; do not reuse)\n");
+        out.push_str(
+            "\n## REWOUND / INVALIDATED (standing=out — payloads dropped; do not reuse)\n",
+        );
         for r in &p.rewound {
             out.push_str(&format!(
                 "- [out:{}] node={} agent={} reason: {}\n",
