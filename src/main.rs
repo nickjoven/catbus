@@ -2649,4 +2649,80 @@ mod tests {
             assert!(!parses(&args), "guard accepted {extra:?}");
         }
     }
+
+    /// End to end over the captured rewind-after-pack fixtures (see
+    /// `stored_projection_does_not_re_expose_a_rewound_payload` in project.rs):
+    /// neither `project` output nor what `guard` hands to the child contains
+    /// the payload of the node that was rewound after the projection was stored.
+    #[test]
+    fn guard_does_not_hand_a_rewound_payload_to_the_child() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rewind-after-pack");
+        let cases: [(&str, &[&str]); 2] = [
+            (
+                "a-contested-at-pack",
+                &[
+                    "REWOUND_PAYLOAD_A: rate limit is 100 requests per second",
+                    "rate limit is 10 requests per second",
+                    "refutation of the 100/s claim, resting on the 10/s claim",
+                ],
+            ),
+            (
+                "b-support-any",
+                &[
+                    "REWOUND_PAYLOAD_B: retries are safe because the endpoint is idempotent",
+                    "the endpoint returns 429 when the limit is hit",
+                ],
+            ),
+        ];
+        for (name, payloads) in cases {
+            let dir = tempdir().unwrap();
+            let ket_home = dir.path().join(".ket");
+            let cas = CasStore::init(&ket_home.join("cas")).unwrap();
+            for payload in payloads {
+                cas.put(payload.as_bytes()).unwrap();
+            }
+            let stored = fs::read(fixtures.join(format!("{name}.stored-projection.json"))).unwrap();
+            assert!(String::from_utf8_lossy(&stored).contains("REWOUND_PAYLOAD"));
+            cas.put(&stored).unwrap();
+            let audit_path = fixtures.join(format!("{name}.audit.json"));
+
+            cmd_project(&ket_home, project_args_for(audit_path.clone()), false).unwrap();
+
+            let seen = dir.path().join("child_saw.txt");
+            let gargs = guard_args_for(
+                audit_path,
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!(
+                        "cp \"$CATBUS_PROJECTION_FILE\" \"{}\" && printf %s \"$CATBUS_PROJECTION\" >> \"{}\"",
+                        seen.display(),
+                        seen.display()
+                    ),
+                ],
+            );
+            assert_eq!(
+                cmd_guard(&ket_home, gargs, false).unwrap(),
+                ExitCode::SUCCESS
+            );
+            let delivered = fs::read_to_string(&seen).unwrap();
+            assert!(
+                delivered.contains("REWOUND / INVALIDATED"),
+                "{name}:\n{delivered}"
+            );
+            assert!(
+                delivered.contains("stored catbus projection, never inlined"),
+                "{name}"
+            );
+            assert!(
+                delivered.contains(payloads[1]),
+                "{name}: standing payload missing"
+            );
+            assert!(
+                !delivered.contains("REWOUND_PAYLOAD"),
+                "{name}:\n{delivered}"
+            );
+        }
+    }
 }
