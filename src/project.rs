@@ -32,6 +32,7 @@ use crate::is_well_formed_cid;
 use anyhow::{anyhow, Context, Result};
 use ket_cas::{Cid, Store as CasStore};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -291,9 +292,18 @@ pub fn validate_audit(audit: &AuditReportInput) -> Result<()> {
     require_single_line(&audit.scope, "scope")?;
     require_cids(&audit.roots, "roots")?;
 
+    let mut seen = HashSet::new();
     for (i, node) in audit.nodes.iter().enumerate() {
         let at = |name: &str| format!("nodes[{i}].{name}");
         require_cid(&node.cid, &at("cid"))?;
+        if !seen.insert(node.cid.as_str()) {
+            return Err(anyhow!(
+                "invalid audit report: {} {} is listed more than once, so the node has no \
+                 single standing",
+                at("cid"),
+                node.cid
+            ));
+        }
         require_cid(&node.output_cid, &at("output_cid"))?;
         require_one_of(&node.standing, &STANDINGS, &at("standing"))?;
         require_one_of(&node.warrant, &WARRANTS, &at("warrant"))?;
@@ -346,6 +356,16 @@ pub fn run_ket_audit(
     } else {
         if roots.is_empty() {
             return Err(anyhow!("provide root CID(s), --all, or --audit-json"));
+        }
+        // Roots go onto ket's command line: only CIDs, never something ket
+        // could read as an option.
+        for root in roots {
+            if !is_well_formed_cid(root) {
+                return Err(anyhow!(
+                    "root {} is not a content id (expected 64 lowercase hex chars)",
+                    quoted(root)
+                ));
+            }
         }
         cmd.args(roots);
     }
@@ -423,8 +443,9 @@ fn is_stored_projection(bytes: &[u8]) -> bool {
 
 /// Read a node's payload for inlining. `output_cid` is checked again here, at
 /// the one place this module turns audit input into a store lookup, so no
-/// caller can reach the store with a string that is not a CID. A stored
-/// projection is never inlined.
+/// caller can reach the store with a string that is not a CID. The bytes must
+/// hash to that CID (so an altered blob, or a link planted in the store, is an
+/// error rather than a "fact"), and a stored projection is never inlined.
 fn bounded_preview(cas: &CasStore, output_cid: &str, max_inline_bytes: usize) -> Result<Payload> {
     require_cid(output_cid, "output_cid")?;
     let cid = Cid::from(output_cid);
@@ -443,6 +464,12 @@ fn bounded_preview(cas: &CasStore, output_cid: &str, max_inline_bytes: usize) ->
         }
         Err(_) => return Ok(withheld(None, "payload not in the store".to_string())),
     };
+    if ket_cas::hash_bytes(&bytes) != cid {
+        return Err(anyhow!(
+            "store blob {output_cid} does not match its content id (integrity check failed); \
+             nothing was projected"
+        ));
+    }
     let len = bytes.len();
     if is_stored_projection(&bytes) {
         return Ok(withheld(Some(len), WITHHELD_PROJECTION.to_string()));
@@ -1150,6 +1177,13 @@ mod tests {
         }];
         rejects(a, "nodes[0].evaluations[0].verifier_id");
 
+        // The same node twice has no single standing.
+        let mut a = base();
+        let mut twin = a.nodes[0].clone();
+        twin.standing = "out".to_string();
+        a.nodes.push(twin);
+        rejects(a, "listed more than once");
+
         // Not JSON at all, and JSON of the wrong shape.
         assert!(parse_audit_json(b"").is_err());
         assert!(parse_audit_json(b"{\"schema\":\"ket.audit/v1\"}").is_err());
@@ -1476,6 +1510,42 @@ mod tests {
         assert!(text.find("claim derived twice").unwrap() < rewound_at);
     }
 
+    /// A blob whose bytes do not hash to its name (altered in place, or a link
+    /// planted in the store) is an error, not a fact.
+    #[test]
+    fn payload_that_does_not_match_its_cid_is_refused() {
+        let dir = tempdir().unwrap();
+        let cas = CasStore::init(&dir.path().join("cas")).unwrap();
+        let claimed = ket_cas::hash_bytes(b"what the report says is here");
+        std::fs::write(cas.root().join(claimed.as_str()), "ALTERED_CONTENT").unwrap();
+
+        for standing in ["in", "contested"] {
+            let audit = one_node_audit(plain_node(
+                claimed.as_str(),
+                standing,
+                "verified_mechanical",
+            ));
+            let err = build_projection(&cas, &audit, 4096)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("integrity check failed"), "{err}");
+            assert!(!err.contains("ALTERED_CONTENT"), "{err}");
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, "OUTSIDE_STORE_MARKER").unwrap();
+            let linked = ket_cas::hash_bytes(b"a second claimed payload");
+            std::os::unix::fs::symlink(&outside, cas.root().join(linked.as_str())).unwrap();
+            let audit = one_node_audit(plain_node(linked.as_str(), "in", "verified_mechanical"));
+            let err = build_projection(&cas, &audit, 4096)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("integrity check failed"), "{err}");
+        }
+    }
+
     #[test]
     fn entry_without_a_payload_says_why() {
         let dir = tempdir().unwrap();
@@ -1506,6 +1576,28 @@ mod tests {
                     "{standing}: wanted {note:?} in\n{text}"
                 );
             }
+        }
+    }
+
+    /// Roots go onto ket's command line; anything that is not a CID is refused
+    /// before ket is started (`true` would otherwise exit 0 here).
+    #[cfg(unix)]
+    #[test]
+    fn live_audit_roots_must_be_content_ids() {
+        let dir = tempdir().unwrap();
+        for bad in ["--compare-policy=model-consensus", "--all", "abc", ""] {
+            let err = run_ket_audit(
+                "true",
+                dir.path(),
+                &[bad.to_string()],
+                false,
+                "mechanical",
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("is not a content id"), "{bad:?}: {err}");
         }
     }
 }
