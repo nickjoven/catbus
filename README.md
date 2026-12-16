@@ -143,10 +143,18 @@ combined with roots, `--all` / `--project-all` / `--project-root`, `--policy`,
 The report is untrusted input either way. catbus accepts schema `ket.audit/v1`
 version 1 with a `ket.warrant-policy/v1` policy, requires every CID it reads
 (policy, roots, node, payload, and the support / attacker / failure lists) to
-be 64 lowercase hex chars, requires known `standing` and `warrant` values, and
-refuses line breaks in the fields it prints on one line. Anything else exits 1
-with an error naming the field. Payloads are only ever looked up in the store
-by content id; a path in place of a CID is rejected, not opened.
+be 64 lowercase hex chars, requires known `standing` and `warrant` values,
+refuses a node listed twice, and refuses line breaks in the fields ket fills
+from a closed set (scope, kind, verifier class, verdict, status). Anything else
+exits 1 with an error naming the field. Free text (agent names, verifier ids,
+evaluator summaries) is accepted and escaped: a value that is not a plain token
+is printed quoted, with control and invisible characters as escapes. Payloads
+are only ever looked up in the store by content id; a path in place of a CID is
+rejected, not opened, and a blob whose bytes do not hash to its CID exits 1.
+
+These checks make a report safe to parse and print. They do not make it true: a
+saved report can state any standing or warrant it likes, and it is projected
+over the store as it is now, not as it was when the report was written.
 
 Nodes are partitioned into five sections:
 - **Verified facts**: `standing=in` with `warrant=verified_mechanical|verified_human`.
@@ -154,21 +162,43 @@ Nodes are partitioned into five sections:
   (`model_only`, `unverified`, `stale`, `failed`).
 - **Context clashes**: `standing=contested`, with attacker and unsettled refs.
 - **Rewound / invalidated**: `standing=out`, a one-line tombstone with the
-  reason. The payload is never inlined.
+  reason. The node's payload is not read.
 - **Evidence gaps**: `standing=unknown`, with the missing support refs. The
   payload is not inlined.
 
 The first three sections inline a node's payload when it is in the store, is
-UTF-8 and is at most `--max-inline-bytes` (default 4096); otherwise the entry
-is a reference. That includes contested payloads: only `out` payloads are
-always dropped.
+UTF-8, is at most `--max-inline-bytes` (default 4096) and is not itself a
+projection; otherwise the entry carries a one-line note saying why not.
+Contested payloads are inlined. Inlined text is indented, and stays indented
+for readers that end lines on a bare CR, a form feed or U+2028.
+
+What "rewound payloads are dropped" covers:
+- An `out` node contributes its tombstone and nothing else.
+- A stored projection (below) is never inlined into a later projection,
+  whatever the report says about its node. It is a copy of other nodes'
+  payloads as they stood when it was stored, and its own standing does not
+  follow theirs: it has no edge to the contested nodes it covered, and under
+  `--support any` it outlives a rewound parent. It is recognised by its bytes
+  (the stored JSON, `--json project` output, or a rendered block) and listed as
+  a reference.
+- Not covered: content is not tracked across nodes. If a node that stands
+  carries the same bytes as a rewound one, they are inlined under the standing
+  node (ket's claim-level rule: a claim is `in` while any derivation of it
+  is). The same goes for a node of any other kind that quotes a rewound
+  payload inside its own.
 
 `--fail-on-clash` makes `project` exit 1, and stops `guard` before it launches
 the command, when any node is contested. It looks at contested nodes only: an
 incomplete audit (`complete: false`) and evidence gaps are shown in the
-projection but do not fail the gate. `project --pack` stores the projection
-blob and a context node before the gate is evaluated, so `--pack
---fail-on-clash` on a contested report stores the node and still exits 1.
+projection but do not fail the gate.
+
+`project --pack` stores the projection as a blob plus a `context` node whose
+parents are the `standing=in` nodes it covered. It does so before the gate is
+evaluated, so `--pack --fail-on-clash` on a contested report stores the node
+and still exits 1. The stored blob is a snapshot: it keeps the payloads that
+were inlined when it was stored, so reading that blob directly (`ket get`)
+shows them whatever has happened to their nodes since. Later projections list
+the stored node but never inline it.
 
 `catbus guard` builds a projection when given any of `--policy`,
 `--audit-json`, `--project-all`, `--project-root` or `--fail-on-clash` (live
