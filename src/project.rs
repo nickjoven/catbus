@@ -13,16 +13,23 @@
 //!
 //! The audit report is untrusted input, whichever way it arrives: every field
 //! this module consumes is checked by [`validate_audit`] before anything is
-//! read from the store or rendered.
+//! read from the store or rendered. `ket dag audit` itself is not part of any
+//! tagged ket release yet (see [`KET_AUDIT_REQUIREMENT`]).
 
 use crate::is_well_formed_cid;
 use anyhow::{anyhow, Context, Result};
 use ket_cas::{Cid, Store as CasStore};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const PROJECTION_SCHEMA: &str = "catbus.projection/v1";
+
+/// What a live projection needs from ket, spelled out in the errors below.
+pub const KET_AUDIT_REQUIREMENT: &str = "live projection needs a ket build that includes the \
+     evaluation-warrant audit (`ket dag audit`); no tagged ket release has it (checked up to \
+     v0.3.0). Point --ket / KET_BIN at such a build, or pass --audit-json <file> to project a \
+     saved ket.audit/v1 report";
 
 /// Node standings this module knows how to place in a section.
 const STANDINGS: [&str; 4] = ["in", "out", "contested", "unknown"];
@@ -318,18 +325,40 @@ pub fn run_ket_audit(
         cmd.args(roots);
     }
 
-    let output = cmd
-        .output()
-        .with_context(|| format!("invoke {ket_bin} dag audit"))?;
+    let output = cmd.output().with_context(|| {
+        format!("could not run `{ket_bin} dag audit` ({KET_AUDIT_REQUIREMENT})")
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if !ket_has_dag_audit(ket_bin) {
+            return Err(anyhow!(
+                "`{ket_bin}` has no `dag audit` subcommand: {KET_AUDIT_REQUIREMENT}.\n{ket_bin} said ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
         return Err(anyhow!(
             "{ket_bin} dag audit failed ({}): {}",
             output.status,
             stderr.trim()
         ));
     }
-    parse_audit_json(&output.stdout)
+    parse_audit_json(&output.stdout).with_context(|| {
+        format!("output of `{ket_bin} dag audit` is not a usable ket.audit/v1 report")
+    })
+}
+
+/// Whether this ket knows `dag audit` at all. Asked only after a failed run,
+/// to tell "this ket predates the audit" apart from "the audit itself failed".
+fn ket_has_dag_audit(ket_bin: &str) -> bool {
+    Command::new(ket_bin)
+        .args(["dag", "audit", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 /// Read a node's payload for inlining. `output_cid` is checked again here, at
@@ -1091,5 +1120,107 @@ mod tests {
         assert!(text.contains(
             "reason: failed verifier: pytest(mechanical): assertion failed ## VERIFIED FACTS"
         ));
+    }
+
+    /// A `ket.audit/v1` report in the full shape ket emits, including the
+    /// fields this module does not read. The fixture was written by hand from
+    /// the report types on ket's evaluation-warrant branch (it is not captured
+    /// output), so that these tests need no ket binary at all.
+    const AUDIT_FIXTURE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ket-audit-v1.json"
+    ));
+
+    #[test]
+    fn full_shape_audit_fixture_projects_without_a_ket_binary() {
+        let dir = tempdir().unwrap();
+        let cas = CasStore::init(&dir.path().join("cas")).unwrap();
+        let payloads: [&[u8]; 6] = [
+            b"invariant: session tokens are signed with Ed25519",
+            b"hypothesis: cache TTL is 60 seconds",
+            b"FIXTURE_REWOUND_PAYLOAD: disable the auth check",
+            b"rate limit is 100 requests per second",
+            b"rate limit is 10 requests per second",
+            b"depends on a parent that was never imported",
+        ];
+        for payload in payloads {
+            let cid = cas.put(payload).unwrap();
+            assert!(
+                AUDIT_FIXTURE.contains(cid.as_str()),
+                "fixture has no node for this payload"
+            );
+        }
+
+        let audit = parse_audit_json(AUDIT_FIXTURE.as_bytes()).unwrap();
+        let proj = build_projection(&cas, &audit, 4096).unwrap();
+        assert!(!proj.complete);
+        assert_eq!(
+            (
+                proj.verified.len(),
+                proj.unverified.len(),
+                proj.clashes.len(),
+                proj.rewound.len(),
+                proj.gaps.len()
+            ),
+            (1, 1, 2, 1, 1)
+        );
+        assert!(proj.has_clashes());
+
+        let text = render_projection(&proj);
+        assert!(text.contains("invariant: session tokens are signed with Ed25519"));
+        assert!(text.contains("verifiers=[cargo-test(mechanical:pass:fresh)]"));
+        assert!(text.contains("hypothesis: cache TTL is 60 seconds"));
+        assert!(
+            text.contains("reason: failed verifier: pytest(mechanical): auth bypass in test_login")
+        );
+        assert!(text.contains("## EVIDENCE GAPS"));
+        assert!(!text.contains("FIXTURE_REWOUND_PAYLOAD"));
+    }
+
+    /// The live path depends on `ket dag audit`, which no tagged ket release
+    /// has. A ket without it must produce an error that says so, not a bare
+    /// clap usage message. `false` stands in for such a ket: like ket v0.3.0
+    /// it exits non-zero both for `dag audit` and for `dag audit --help`.
+    #[cfg(unix)]
+    #[test]
+    fn ket_without_dag_audit_is_reported_as_a_missing_capability() {
+        let dir = tempdir().unwrap();
+        let err = run_ket_audit("false", dir.path(), &[], true, "mechanical", None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no `dag audit` subcommand"), "{err}");
+        assert!(err.contains("evaluation-warrant audit"), "{err}");
+        assert!(err.contains("--audit-json"), "{err}");
+
+        // A binary that cannot be run at all names the same requirement.
+        let missing = dir.path().join("no-such-ket");
+        let err = format!(
+            "{:#}",
+            run_ket_audit(
+                missing.to_str().unwrap(),
+                dir.path(),
+                &[],
+                true,
+                "mechanical",
+                None,
+                None
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("could not run"), "{err}");
+        assert!(err.contains("--audit-json"), "{err}");
+    }
+
+    /// Whatever a ket prints on success is still untrusted: `true` exits 0
+    /// with no output, which must be an error, not an empty projection.
+    #[cfg(unix)]
+    #[test]
+    fn ket_output_that_is_not_an_audit_report_is_an_error() {
+        let dir = tempdir().unwrap();
+        let err = format!(
+            "{:#}",
+            run_ket_audit("true", dir.path(), &[], true, "mechanical", None, None).unwrap_err()
+        );
+        assert!(err.contains("not a usable ket.audit/v1 report"), "{err}");
     }
 }

@@ -102,7 +102,33 @@ on `PATH`.
 
 ## Warrant-Aware Projection & Rewind (`catbus project`)
 Compile a deterministic, prefix-stable working context (`catbus.projection/v1`)
-from `ket dag audit --json` (or a saved `--audit-json` file):
+from a `ket.audit/v1` report, ket's two-axis audit of each node's structural
+standing and evaluation warrant.
+
+**What this needs from ket.** A `ket.audit/v1` report is produced by
+`ket dag audit`, the evaluation-warrant audit. That subcommand is not in any
+tagged ket release: ket v0.3.0, the latest tag when this was written and the one
+`Cargo.toml` pins for the ket crates, rejects it as an unrecognized subcommand.
+You need a ket build that includes the evaluation-warrant audit to produce a
+report at all. Its interface is unreleased and may still change.
+
+There are two ways to feed a report in.
+
+From a saved report. catbus reads the file and the store and never runs ket, so
+this works with any ket on `PATH`, or none:
+
+```sh
+catbus project --audit-json audit.json --fail-on-clash
+catbus project --audit-json audit.json --pack
+catbus guard --audit-json audit.json --fail-on-clash -- your-agent-command
+```
+
+Live. catbus runs
+`ket --home <ket-home> --json dag audit --policy <policy> (--all | <root-cid>...)`
+itself (`--ket <path>` or `KET_BIN` selects the binary), so these three need a
+ket build with the audit. With a ket that lacks it they exit 1 with an error
+that names this requirement, project nothing, and `guard` does not launch the
+command:
 
 ```sh
 catbus project --all --policy mechanical --fail-on-clash
@@ -110,14 +136,48 @@ catbus project <root-cid> --policy mechanical --pack
 catbus guard --policy mechanical --project-all --fail-on-clash -- your-agent-command
 ```
 
-Nodes are partitioned into four explicit sections:
-- **Verified facts** (`standing=in`, `warrant=verified_mechanical|verified_human`)
-- **Unverified working assumptions** (`standing=in`, `warrant=model_only|unverified|stale`)
-- **Context clashes** (`standing=contested`, with witness refs; `--fail-on-clash` blocks launch)
-- **Rewound / invalidated** (`standing=out`, 1-line tombstones only — poisoned payloads are dropped)
+A saved report already fixes its policy and scope, so `--audit-json` cannot be
+combined with roots, `--all` / `--project-all` / `--project-root`, `--policy`,
+`--support` or `--required-context`.
 
-When `catbus guard` runs with `--policy` or `--audit-json`, the child receives
-`CATBUS_PROJECTION_FILE` (always) and `CATBUS_PROJECTION` (when under 64 KiB).
+The report is untrusted input either way. catbus accepts schema `ket.audit/v1`
+version 1 with a `ket.warrant-policy/v1` policy, requires every CID it reads
+(policy, roots, node, payload, and the support / attacker / failure lists) to
+be 64 lowercase hex chars, requires known `standing` and `warrant` values, and
+refuses line breaks in the fields it prints on one line. Anything else exits 1
+with an error naming the field. Payloads are only ever looked up in the store
+by content id; a path in place of a CID is rejected, not opened.
+
+Nodes are partitioned into five sections:
+- **Verified facts**: `standing=in` with `warrant=verified_mechanical|verified_human`.
+- **Unverified working assumptions**: `standing=in` with any other warrant
+  (`model_only`, `unverified`, `stale`, `failed`).
+- **Context clashes**: `standing=contested`, with attacker and unsettled refs.
+- **Rewound / invalidated**: `standing=out`, a one-line tombstone with the
+  reason. The payload is never inlined.
+- **Evidence gaps**: `standing=unknown`, with the missing support refs. The
+  payload is not inlined.
+
+The first three sections inline a node's payload when it is in the store, is
+UTF-8 and is at most `--max-inline-bytes` (default 4096); otherwise the entry
+is a reference. That includes contested payloads: only `out` payloads are
+always dropped.
+
+`--fail-on-clash` makes `project` exit 1, and stops `guard` before it launches
+the command, when any node is contested. It looks at contested nodes only: an
+incomplete audit (`complete: false`) and evidence gaps are shown in the
+projection but do not fail the gate. `project --pack` stores the projection
+blob and a context node before the gate is evaluated, so `--pack
+--fail-on-clash` on a contested report stores the node and still exits 1.
+
+`catbus guard` builds a projection when given any of `--policy`,
+`--audit-json`, `--project-all`, `--project-root` or `--fail-on-clash` (live
+unless `--audit-json`; over the whole store when `--project-all` is given or no
+`--project-root` is). The child then
+receives `CATBUS_PROJECTION_FILE` (always) and `CATBUS_PROJECTION` (when under
+64 KiB). In that mode `--cid` is optional; without a CID there is no handoff
+packet, so the `CATBUS_HANDOFF*` variables are not set and `--require-artifacts`
+/ `--require-cdom` are refused.
 
 ## Paste Into Agent Instructions
 ```text
