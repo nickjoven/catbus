@@ -180,8 +180,10 @@ struct GuardArgs {
     #[arg(long)]
     policy: Option<String>,
 
-    /// Optional precomputed ket.audit/v1 JSON file for projection gating
-    #[arg(long)]
+    /// Optional precomputed ket.audit/v1 JSON file for projection gating. The
+    /// report already names its policy and scope, so this cannot be combined
+    /// with the options that drive a live `ket dag audit`.
+    #[arg(long, conflicts_with_all = ["policy", "project_all", "project_roots", "support", "required_context"])]
     audit_json: Option<PathBuf>,
 
     /// Path to ket executable when running live `ket dag audit` (env: KET_BIN)
@@ -215,7 +217,8 @@ struct GuardArgs {
     /// Command to run after validation and handoff output. It receives
     /// CATBUS_CID, CATBUS_HANDOFF_FILE (always) and CATBUS_HANDOFF (the block,
     /// only when it is under 64 KiB), plus CATBUS_PROJECTION_FILE/CATBUS_PROJECTION
-    /// when --policy or --audit-json is used, and its exit status is relayed.
+    /// when a projection is requested (--policy, --audit-json, --project-all,
+    /// --project-root or --fail-on-clash), and its exit status is relayed.
     #[arg(last = true)]
     cmd: Vec<String>,
 }
@@ -241,8 +244,10 @@ struct ProjectArgs {
     #[arg(long)]
     required_context: Option<String>,
 
-    /// Read a precomputed ket.audit/v1 JSON file instead of invoking `ket dag audit`
-    #[arg(long)]
+    /// Read a precomputed ket.audit/v1 JSON file instead of invoking `ket dag
+    /// audit`. The report already names its policy and scope, so this cannot
+    /// be combined with roots, --all, --policy, --support or --required-context.
+    #[arg(long, conflicts_with_all = ["roots", "all", "policy", "support", "required_context"])]
     audit_json: Option<PathBuf>,
 
     /// Path to ket executable (env: KET_BIN)
@@ -1028,6 +1033,14 @@ fn cmd_guard(base: &Path, args: GuardArgs, json: bool) -> Result<ExitCode> {
     if cid_opt.is_none() && !wants_projection {
         return Err(anyhow!(
             "missing CID (use --cid / CATBUS_CID, or pass --policy / --audit-json for projection guard)"
+        ));
+    }
+    // These two flags check the handoff packet. With no packet to check they
+    // would be silently skipped, which is not what a gate should do.
+    if cid_opt.is_none() && (args.require_artifacts || args.require_cdom) {
+        return Err(anyhow!(
+            "--require-artifacts / --require-cdom check a handoff packet, and none was given \
+             (use --cid or set CATBUS_CID)"
         ));
     }
 
@@ -2320,7 +2333,7 @@ mod tests {
             cid: None,
             require_artifacts: false,
             require_cdom: false,
-            policy: Some("mechanical".into()),
+            policy: None,
             audit_json: Some(clean_path),
             ket: "ket".into(),
             project_all: false,
@@ -2371,7 +2384,7 @@ mod tests {
             cid: None,
             require_artifacts: false,
             require_cdom: false,
-            policy: Some("mechanical".into()),
+            policy: None,
             audit_json: Some(clash_path),
             ket: "ket".into(),
             project_all: false,
@@ -2437,6 +2450,53 @@ mod tests {
         }
     }
 
+    /// `catbus project --fail-on-clash` fails on a contested node, and only
+    /// when the flag is given.
+    #[test]
+    fn project_fail_on_clash_gate() {
+        let dir = tempdir().unwrap();
+        let ket_home = dir.path().join(".ket");
+        let cas = CasStore::init(&ket_home.join("cas")).unwrap();
+        let blob = cas.put(b"rate limit is 100/s").unwrap();
+        let clash = audit_json_text(serde_json::json!([{
+            "cid": "1".repeat(64),
+            "output_cid": blob.as_str(),
+            "kind": "reasoning",
+            "agent": "claude",
+            "standing": "contested",
+            "warrant": "unverified",
+            "attackers": ["2".repeat(64)],
+            "unsettled": ["2".repeat(64)]
+        }]));
+        let clash_path = dir.path().join("clash.json");
+        fs::write(&clash_path, clash).unwrap();
+
+        let mut gated = project_args_for(clash_path.clone());
+        gated.fail_on_clash = true;
+        let err = cmd_project(&ket_home, gated, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 contested node(s)"), "{err}");
+
+        // Without the flag the same report projects and exits 0.
+        cmd_project(&ket_home, project_args_for(clash_path), false).unwrap();
+
+        // A clash-free report passes the gate.
+        let clean = audit_json_text(serde_json::json!([{
+            "cid": "1".repeat(64),
+            "output_cid": blob.as_str(),
+            "kind": "reasoning",
+            "agent": "claude",
+            "standing": "in",
+            "warrant": "model_only"
+        }]));
+        let clean_path = dir.path().join("clean.json");
+        fs::write(&clean_path, clean).unwrap();
+        let mut gated = project_args_for(clean_path);
+        gated.fail_on_clash = true;
+        cmd_project(&ket_home, gated, false).unwrap();
+    }
+
     /// Regression: an `--audit-json` file whose `output_cid` (or node `cid`)
     /// is a path made `project`, `project --pack` and `guard` read a file
     /// outside the store. They now refuse the report, store nothing and do
@@ -2499,5 +2559,89 @@ mod tests {
             blobs_before,
             "a refused report must not store a projection"
         );
+    }
+
+    /// `--require-artifacts` / `--require-cdom` check the handoff packet; a
+    /// projection-only guard has no packet, so it refuses instead of skipping
+    /// the check.
+    #[test]
+    fn guard_require_flags_need_a_handoff_cid() {
+        let dir = tempdir().unwrap();
+        let ket_home = dir.path().join(".ket");
+        CasStore::init(&ket_home.join("cas")).unwrap();
+        let path = dir.path().join("empty.json");
+        fs::write(&path, audit_json_text(serde_json::json!([]))).unwrap();
+
+        for (artifacts, cdom) in [(true, false), (false, true)] {
+            let marker = dir.path().join(format!("ran-{artifacts}-{cdom}"));
+            let mut gargs = guard_args_for(
+                path.clone(),
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("touch \"{}\"", marker.display()),
+                ],
+            );
+            gargs.require_artifacts = artifacts;
+            gargs.require_cdom = cdom;
+            let err = cmd_guard(&ket_home, gargs, false).unwrap_err().to_string();
+            // cmd_guard falls back to CATBUS_CID; the message is only this
+            // one when the test environment does not set it.
+            if std::env::var_os("CATBUS_CID").is_none() {
+                assert!(err.contains("check a handoff packet"), "{err}");
+            }
+            assert!(!marker.exists(), "guard must not run the child");
+        }
+    }
+
+    /// A saved audit already fixes policy and scope, so the options that drive
+    /// a live `ket dag audit` are refused next to `--audit-json` rather than
+    /// silently ignored. Defaults do not count as a conflict.
+    #[test]
+    fn audit_json_conflicts_with_live_audit_options() {
+        let parses = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).is_ok();
+
+        assert!(parses(&["catbus", "project", "--audit-json", "a.json"]));
+        assert!(parses(&[
+            "catbus",
+            "project",
+            "--audit-json",
+            "a.json",
+            "--fail-on-clash",
+            "--pack"
+        ]));
+        for extra in [
+            vec!["--policy", "mechanical"],
+            vec!["--all"],
+            vec!["--support", "any"],
+            vec!["--required-context", "ctx"],
+            vec!["1111"],
+        ] {
+            let mut args = vec!["catbus", "project", "--audit-json", "a.json"];
+            args.extend(extra.iter().copied());
+            assert!(!parses(&args), "project accepted {extra:?}");
+        }
+
+        assert!(parses(&["catbus", "guard", "--audit-json", "a.json"]));
+        assert!(parses(&[
+            "catbus",
+            "guard",
+            "--audit-json",
+            "a.json",
+            "--fail-on-clash",
+            "--",
+            "true"
+        ]));
+        for extra in [
+            vec!["--policy", "mechanical"],
+            vec!["--project-all"],
+            vec!["--project-root", "1111"],
+            vec!["--support", "any"],
+            vec!["--required-context", "ctx"],
+        ] {
+            let mut args = vec!["catbus", "guard", "--audit-json", "a.json"];
+            args.extend(extra.iter().copied());
+            assert!(!parses(&args), "guard accepted {extra:?}");
+        }
     }
 }
