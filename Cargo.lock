@@ -412,7 +412,7 @@ dependencies = [
 [[package]]
 name = "ket-cas"
 version = "0.3.0"
-source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#aa30cc161dfbc603c39372182c68e2e98827cee3"
+source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#d8a2d21a325c40eb1c81a6eeead3796427583b82"
 dependencies = [
  "blake3",
  "serde",
@@ -422,7 +422,7 @@ dependencies = [
 [[package]]
 name = "ket-cdom"
 version = "0.3.0"
-source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#aa30cc161dfbc603c39372182c68e2e98827cee3"
+source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#d8a2d21a325c40eb1c81a6eeead3796427583b82"
 dependencies = [
  "ket-cas",
  "serde",
@@ -436,7 +436,7 @@ dependencies = [
 [[package]]
 name = "ket-dag"
 version = "0.3.0"
-source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#aa30cc161dfbc603c39372182c68e2e98827cee3"
+source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#d8a2d21a325c40eb1c81a6eeead3796427583b82"
 dependencies = [
  "base64",
  "chrono",
@@ -449,7 +449,7 @@ dependencies = [
 [[package]]
 name = "ket-sql"
 version = "0.3.0"
-source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#aa30cc161dfbc603c39372182c68e2e98827cee3"
+source = "git+https://github.com/nickjoven/ket.git?tag=v0.3.0#d8a2d21a325c40eb1c81a6eeead3796427583b82"
 dependencies = [
  "chrono",
  "ket-cas",

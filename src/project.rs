@@ -1566,7 +1566,7 @@ mod tests {
     /// Each case is a real run, captured: `project --all --pack`, then a failed
     /// mechanical evaluation recorded against one covered node, then the audit
     /// of the whole store. The `.audit.json` file is that last audit as ket
-    /// printed it (ket's evaluation-warrant branch at 920347b) and the
+    /// printed it (ket's evaluation-warrant branch at f310ad5) and the
     /// `.stored-projection.json` file is the blob `--pack` had stored, byte for
     /// byte. No ket is needed to run this.
     ///
